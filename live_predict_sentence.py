@@ -1,71 +1,109 @@
+import os
+os.environ["TF_CPP_MIN_LOG_LEVEL"] = "3"
+
 import cv2
 import mediapipe as mp
-import pickle
+import numpy as np
+import tensorflow as tf
 import time
-from grammar_corrector import correct_sentence  # ✅ Grammar fixer (Hugging Face version)
 
-# Load trained model
-with open("model/gesture_model.pkl", "rb") as f:
-    model = pickle.load(f)
+MODEL_PATH = "model/gesture_model.h5"
+LABELS_PATH = "model/labels.npy"
+WINDOW = "Live Prediction (click QUIT)"
+SEQ_LEN = 30
+CONF_THRESH = 0.80
+SMOOTH_N = 5  # simple vote over last N predictions
 
-# MediaPipe setup
+# Load model/labels
+model = tf.keras.models.load_model(MODEL_PATH)
+labels = np.load(LABELS_PATH)
+
 mp_hands = mp.solutions.hands
-hands = mp_hands.Hands(max_num_hands=1, min_detection_confidence=0.7)
 mp_draw = mp.solutions.drawing_utils
+hands = mp_hands.Hands(max_num_hands=2, min_detection_confidence=0.7, min_tracking_confidence=0.7)
 
-# Webcam setup
 cap = cv2.VideoCapture(0)
+cv2.namedWindow(WINDOW)
 
-# Sentence storage
+# Button
+btn_quit = (10, 0, 140, 0)  # will reposition
+def draw_button(img, rect, text, fill=(40,40,40)):
+    x1,y1,x2,y2 = rect
+    cv2.rectangle(img, (x1,y1), (x2,y2), fill, -1, cv2.LINE_AA)
+    cv2.rectangle(img, (x1,y1), (x2,y2), (30,30,30), 2, cv2.LINE_AA)
+    (tw,th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.7, 2)
+    cx = x1 + (x2-x1 - tw)//2
+    cy = y1 + (y2-y1 + th)//2
+    cv2.putText(img, text, (cx, cy), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255,255,255), 2, cv2.LINE_AA)
+
+running = True
+def on_mouse(event, x, y, flags, param):
+    global running
+    if event == cv2.EVENT_LBUTTONDOWN:
+        x1,y1,x2,y2 = btn_quit
+        if x1 <= x <= x2 and y1 <= y <= y2:
+            running = False
+cv2.setMouseCallback(WINDOW, on_mouse)
+
+sequence = []
+recent = []
 sentence = []
-last_word = ""
-last_word_time = time.time()
-last_correction_time = time.time()
-polished = ""  # initialized once
+last_word_time = 0
 
-# Update sentence only if word changes
-def update_sentence(word):
-    global last_word, last_word_time, sentence
-    if word != last_word and time.time() - last_word_time > 1:
-        sentence.append(word)
-        last_word = word
-        last_word_time = time.time()
-
-print("🎥 Live Sign Prediction Running — Press 'q' to quit.")
-
-while cap.isOpened():
-    ret, frame = cap.read()
-    if not ret:
+while running:
+    ok, frame = cap.read()
+    if not ok:
         break
-
     frame = cv2.flip(frame, 1)
+    h,w = frame.shape[:2]
+    # position quit button
+    pad, btn_h, btn_w = 10, 40, 130
+    y1 = h - btn_h - pad
+    btn_quit = (pad, y1, pad + btn_w, y1 + btn_h)
+
+    # Mediapipe
     rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-    result = hands.process(rgb)
-    frame = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+    res = hands.process(rgb)
 
-    if result.multi_hand_landmarks:
-        for lm in result.multi_hand_landmarks:
+    vec = []
+    if res.multi_hand_landmarks:
+        for lm in res.multi_hand_landmarks[:2]:
             mp_draw.draw_landmarks(frame, lm, mp_hands.HAND_CONNECTIONS)
-            row = [v for p in lm.landmark for v in (p.x, p.y, p.z)]
-            if len(row) == 63:
-                pred = model.predict([row])[0]
-                update_sentence(pred)
-                cv2.putText(frame, f"{pred}", (10, 60),
-                            cv2.FONT_HERSHEY_SIMPLEX, 1.2, (0, 255, 0), 3)
+            vec.extend([v for p in lm.landmark for v in (p.x, p.y, p.z)])
+    if len(vec) == 63: vec.extend([0.0]*63)
+    if len(vec) == 0:  vec.extend([0.0]*126)
 
-    # 🧠 Grammar correction every 2 seconds only
-    raw_text = " ".join(sentence[-5:])
-    if time.time() - last_correction_time > 2:
-        polished = correct_sentence(raw_text)
-        last_correction_time = time.time()
+    sequence.append(vec)
+    if len(sequence) > SEQ_LEN:
+        sequence.pop(0)
 
-    # Display corrected sentence
-    cv2.putText(frame, polished, (10, 450),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.9, (255, 255, 255), 2)
+    word = ""
+    conf = 0.0
+    if len(sequence) == SEQ_LEN:
+        inp = np.expand_dims(np.array(sequence, dtype=np.float32), axis=0)
+        probs = model.predict(inp, verbose=0)[0]
+        idx = int(np.argmax(probs))
+        conf = float(probs[idx])
+        word = str(labels[idx])
+        recent.append(word)
+        if len(recent) > SMOOTH_N:
+            recent.pop(0)
+        # Simple smoothing vote
+        voted = max(set(recent), key=recent.count)
+        if voted == word and conf >= CONF_THRESH and (time.time() - last_word_time) > 1.0:
+            if not sentence or sentence[-1] != word:
+                sentence.append(word)
+                last_word_time = time.time()
 
-    cv2.imshow("Live Sign to Sentence", frame)
+    # HUD
+    cv2.putText(frame, f"{word} ({conf:.2f})", (10, 40),
+                cv2.FONT_HERSHEY_SIMPLEX, 1.2, (0,255,0), 3, cv2.LINE_AA)
+    cv2.putText(frame, " ".join(sentence[-8:]), (10, 80),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.9, (255,255,255), 2, cv2.LINE_AA)
 
-    if cv2.waitKey(1) & 0xFF == ord('q'):
+    draw_button(frame, btn_quit, "QUIT")
+    cv2.imshow(WINDOW, frame)
+    if cv2.waitKey(1) == 27:  # Esc optional
         break
 
 cap.release()
